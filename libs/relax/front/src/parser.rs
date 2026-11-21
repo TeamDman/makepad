@@ -3027,7 +3027,8 @@ impl<'a> Parser<'a> {
     fn expand_linkage_attrs(&mut self, attrs: &mut [Attr]) -> PResult<()> {
         if self.cfg_out != 0 || self.macros.is_none() || !self.cfg_active(attrs) { return Ok(()); }
         for attr in attrs {
-            let (lo, hi) = (attr.toks.lo as usize, attr.toks.hi as usize);
+            let meta = attr.meta_tokens(|i| self.toks.kind_at(i as usize));
+            let (lo, hi) = (meta.lo as usize, meta.hi as usize);
             if hi <= lo + 3 || self.toks.kind_at(lo + 1) != T::Eq { continue; }
             let name = String::from_utf8_lossy(self.tok_text(self.toks.at(lo))).into_owned();
             if !matches!(name.as_str(), "link_name" | "export_name" | "link_section") { continue; }
@@ -3038,10 +3039,17 @@ impl<'a> Parser<'a> {
                 .map_err(|msg| PErr { pos: self.toks.at(lo).lo, msg })?;
             if !string { return Err(PErr { pos: self.toks.at(lo).lo, msg: format!("`{name}` requires a string literal") }); }
             let mut w = TokText::default();
+            if meta != attr.toks {
+                w.word(T::KwUnsafe, "unsafe");
+                w.word(T::OpenParen, "(");
+            }
             w.word(T::Ident, &name);
             w.word(T::Eq, "=");
             w.word(T::Str, &format!("{text:?}"));
-            let start = self.expand_toks(&w.s, &w.toks, self.toks.at(lo).lo);
+            if meta != attr.toks {
+                w.word(T::CloseParen, ")");
+            }
+            let start = self.expand_toks(&w.s, &w.toks, self.toks.at(attr.toks.lo as usize).lo);
             attr.toks = TokRange { lo: start as u32, hi: (self.toks.len() - 1) as u32 };
         }
         Ok(())
