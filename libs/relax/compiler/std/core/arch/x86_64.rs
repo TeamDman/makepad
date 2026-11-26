@@ -1242,6 +1242,12 @@ pub unsafe fn _mm256_storeu_si256(mem_addr: *mut __m256i, a: __m256i) {
 }
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
+pub unsafe fn _mm256_storeu2_m128i(hiaddr: *mut __m128i, loaddr: *mut __m128i, a: __m256i) {
+    vx::vx_store(loaddr as *mut u8, i_lo(&a));
+    vx::vx_store(hiaddr as *mut u8, i_hi(&a));
+}
+#[inline]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
 pub fn _mm256_setzero_si256() -> __m256i {
     unsafe {
         let z = _mm_setzero_si128();

@@ -9,7 +9,7 @@
 //! Rules followed (cargo, resolver 2; https://doc.rust-lang.org/cargo/reference/):
 //! - packages: path dependencies (relative to the manifest), git dependencies (below),
 //!   `[patch.crates-io]` and `[patch."<git url>"]` of the workspace root (path or git
-//!   replacements), registry packages from a vendored directory when `.cargo/config.toml`
+//!   replacements, including locked registry replacements for git packages), registry packages from a vendored directory when `.cargo/config.toml`
 //!   replaces crates-io with one (`[source.crates-io] replace-with`, `[source.<x>] directory`;
 //!   the config files of the start folder and every folder above it, the nearest first, as cargo
 //!   reads them), else from Cargo.lock (sources under $CARGO_HOME/registry/src);
@@ -330,11 +330,12 @@ fn target_tables<'a>(t: &'a TomlTable, kind: &str, manifest: &str) -> Result<Vec
     }
 }
 
-/// A `[patch]` replacement: a path package or a git source.
+/// A replacement declared by the root manifest.
 #[derive(Clone, Debug)]
 enum Patch {
     Path(String),
     Git(GitSrc),
+    Registry(String),
 }
 
 /// A package in Cargo.lock, with its source and dependency entries.
@@ -449,6 +450,10 @@ impl Workspace {
                     let target = match (s(v, "path"), git_src(v, &format!("{}/Cargo.toml", root), k)?) {
                         (_, Some(g)) => Patch::Git(g),
                         (Some(path), None) => Patch::Path(join(&root, &path)),
+                        (None, None) if skey != "crates-io" && !v.contains_key("registry") => {
+                            let Some(req) = s(v, "version") else { continue };
+                            Patch::Registry(req)
+                        }
                         (None, None) => continue,
                     };
                     patches.insert((skey.clone(), s(v, "package").unwrap_or_else(|| k.clone())), target);
@@ -1016,16 +1021,40 @@ impl Resolver {
                 let package = s(&st, "package").unwrap_or_else(|| key.clone());
                 let mut git = git_src(&st, &format!("{}/Cargo.toml", dir), key)?;
                 let mut path = s(&st, "path").map(|p| join(&base_dir, &p));
-                let own_path = path.is_some() && !from_ws;
-                // the root workspace's [patch] of the dependency's source (crates-io or its repository)
-                if path.is_none() && (git.is_some() || !st.contains_key("registry")) {
-                    let src = git.as_ref().map_or_else(|| "crates-io".to_string(), |g| canonical_url(&g.url));
+                let mut own_path = path.is_some() && !from_ws;
+                let mut req = s(&st, "version").unwrap_or_else(|| "*".to_string());
+                // Cargo assigns path siblings (also those inherited from a workspace) the git source of their parent.
+                let patch_source = if path.is_some() {
+                    match &source { Source::Git(g) => Some(canonical_url(&g.url)), _ => None }
+                } else if let Some(g) = &git {
+                    Some(canonical_url(&g.url))
+                } else {
+                    (!st.contains_key("registry")).then(|| "crates-io".to_string())
+                };
+                if let Some(src) = patch_source {
                     match self.ws.patches.get(&(src, package.clone())) {
                         Some(Patch::Path(p)) => {
                             path = Some(p.clone());
                             git = None;
+                            own_path = false;
                         }
-                        Some(Patch::Git(g)) => git = Some(g.clone()),
+                        Some(Patch::Git(g)) => {
+                            path = None;
+                            git = Some(g.clone());
+                            own_path = false;
+                        }
+                        Some(Patch::Registry(patch_req)) => {
+                            // A patch is a candidate. Keep the original source if Cargo selected
+                            // it for this edge, even when another version was patched elsewhere.
+                            if let Some(locked) = self.locked_edge((&name, &version), &package, patch_req) {
+                                if !st.contains_key("version") || crate::registry::Version::parse(&locked).is_some_and(|v| crate::registry::matches(&req, &v)) {
+                                    path = None;
+                                    git = None;
+                                    own_path = false;
+                                    req = format!("={locked}");
+                                }
+                            }
+                        }
                         None => {}
                     }
                 }
@@ -1041,7 +1070,7 @@ impl Resolver {
                     own_path,
                     path,
                     git,
-                    req: s(&st, "version").unwrap_or_else(|| "*".to_string()),
+                    req,
                 });
             }
             Ok(())
@@ -3447,6 +3476,27 @@ extra = []
     /// the names of the package's units
     fn units(sess: &std::sync::Arc<crate::Session>, dir: &str, pkg: &str) -> Vec<String> {
         unit_graph(sess, dir, pkg, &[]).unwrap_or_else(|e| panic!("{dir} {pkg}: {e}")).units.into_iter().map(|u| u.name).collect()
+    }
+
+    #[test]
+    fn locked_registry_patch_overrides_a_git_workspaces_missing_sibling() {
+        let sess = std::sync::Arc::new(crate::Session::default());
+        let root = tree("git-registry-patch", &[
+            ("Cargo.toml", "[workspace]\nmembers=[]\n[patch.\"https://github.com/example/adapters.git\"]\ncore={package='adapter-core',version='=1.2.0-rc.1'}\n"),
+            ("Cargo.lock", "[[package]]\nname='adapter'\nversion='2.0.0'\nsource='git+https://github.com/example/adapters#0000000000000000000000000000000000000001'\ndependencies=['adapter-core']\n[[package]]\nname='adapter-core'\nversion='1.2.0-rc.1'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"),
+            ("repo/Cargo.toml", "[workspace]\nmembers=['adapter']\n[workspace.dependencies]\ncore={package='adapter-core',path='../missing',version='=1.2.0-rc.1'}\n"),
+            ("repo/adapter/Cargo.toml", "[package]\nname='adapter'\nversion='2.0.0'\n[dependencies]\ncore.workspace=true\n"),
+            ("repo/adapter/src/lib.rs", ""),
+        ]);
+        let mut resolver = Resolver::with(&sess, &root, GitPlaces::run()).unwrap();
+        let source = GitSrc { url: "https://github.com/example/adapters".into(), reference: crate::git::fetch::GitRef::DefaultBranch };
+        let index = resolver.load(&format!("{root}/repo/adapter"), Source::Git(source)).unwrap();
+        let dep = &resolver.manifests[index].deps[0];
+        assert_eq!(dep.key, "core");
+        assert_eq!(dep.package, "adapter-core");
+        assert!(dep.path.is_none() && dep.git.is_none());
+        assert_eq!(dep.req, "=1.2.0-rc.1");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

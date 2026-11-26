@@ -909,6 +909,19 @@ fn round23_instance_rejects_incompatible_const_parameter_type() {
 }
 
 #[test]
+fn associated_method_inherits_impl_header_outlives_bounds() {
+    let (p, t) = program(r#"
+        trait Link { type Target; }
+        trait Sharded: Link { fn shard(target: *const Self::Target) -> usize; }
+        struct Task<S: 'static>(S);
+        impl<S> Link for Task<S> { type Target = usize; }
+        impl<S> Sharded for Task<S> { fn shard(_: *const Self::Target) -> usize { 0 } }
+    "#, "impl_header_outlives");
+    let method = *p.trait_item_def_id.keys().find(|&&d| p.name(d) == "shard").unwrap();
+    assert!(t.compare_impl_item(&p, method).is_ok());
+}
+
+#[test]
 fn round25_dyn_callable_impl_signatures_preserve_lifetimes() {
     // rustc_hir_analysis/src/hir_ty_lowering/dyn_trait.rs:352-419 keeps
     // the principal and Output projection binders when removing Self.

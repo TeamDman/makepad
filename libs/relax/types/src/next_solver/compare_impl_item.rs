@@ -82,7 +82,13 @@ impl Tcx {
             let p = ocx.normalize_predicate(&env, &p);
             ocx.register_obligation(Goal { param_env: env.clone(), predicate: p });
         }
-        let mut wf_tys = Vec::new();
+        // The impl header supplies implied outlives bounds even for associated
+        // functions with no receiver and a projection in the argument type.
+        let mut wf_tys = self.impl_header_wf_types(imp);
+        for ty in wf_tys.clone() {
+            let normalized = ocx.normalize_ty(&env, ty);
+            if normalized != ty { wf_tys.push(normalized); }
+        }
         match prog.def(method).kind {
             DefKind::AssocFn => {
                 let imp_sig = self.fn_item_sig(prog, method).ok_or(NoSolution)?;
@@ -129,6 +135,12 @@ impl Tcx {
 }
 
 impl Tcx {
+    fn impl_header_wf_types(&self, imp: DefId) -> Vec<TyId> {
+        let mut assumed = vec![self.impl_self[&imp]];
+        if let Some(args) = self.impl_trait_args.get(&imp) { assumed.extend_from_slice(args); }
+        assumed
+    }
+
     /// compare_impl_item.rs:2485-2597. Specialization/default associated types
     /// and const-trait conditions are cut; the associated value is a final leaf.
     fn check_type_bounds(&self, prog: &Program, item: DefId, trait_item: DefId) -> Result<(), NoSolution> {
@@ -155,8 +167,7 @@ impl Tcx {
         ocx.register_obligations(obligations);
         ocx.evaluate_obligations_error_on_ambiguity()?;
         // rustc_ty_utils/src/implied_bounds.rs: impl headers are assumed WF.
-        let mut assumed = vec![self.impl_self[&imp]];
-        if let Some(args) = self.impl_trait_args.get(&imp) { assumed.extend_from_slice(args); }
+        let mut assumed = self.impl_header_wf_types(imp);
         let mut normalized = Vec::new();
         for &ty in &assumed { normalized.push(ocx.deeply_normalize_ty(&env, ty)?); }
         assumed.extend(normalized);

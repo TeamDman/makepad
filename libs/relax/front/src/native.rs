@@ -1471,13 +1471,16 @@ fn library_imports(lib: &str) -> Result<Vec<String>, String> {
     Ok(imports.into_iter().collect())
 }
 
-/// What a native library's C code needs from the C runtime beyond what the C compiler links by
+/// What a native library's C code needs beyond what the C compiler links by
 /// default, on `triple`: on Linux (and the other ELF systems) its math, threads and dynamic
 /// loading are libraries of their own. mingw-w64's gcc links its C runtime by default and has no
 /// libdl, so `-ldl` failed every Windows link (relax issue 155: "cannot find -ldl"); Apple's
-/// libSystem holds them all (its link never asked).
+/// libSystem holds them all. On Windows the standalone DLL link must also supply Winsock.
+/// A normal Rust binary gets ws2_32 through std, including for socket calls in native archives.
 fn c_runtime_libs(triple: &str) -> &'static [&'static str] {
-    if triple.contains("-windows") || triple.contains("-apple-") {
+    if triple.contains("-windows") {
+        &["-lws2_32"]
+    } else if triple.contains("-apple-") {
         &[]
     } else {
         &["-lm", "-lpthread", "-ldl"]
@@ -2011,7 +2014,7 @@ fn same_named_archives_stay_their_scripts_own_and_keep_one_order() {
 #[test]
 fn the_c_runtime_libraries_are_the_targets_own() {
     for triple in ["x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc", "aarch64-pc-windows-gnullvm"] {
-        assert!(c_runtime_libs(triple).is_empty(), "{triple}: Windows' C runtime has no libdl, and links its math and threads by default");
+        assert_eq!(c_runtime_libs(triple), ["-lws2_32"], "{triple}: the DLL links native socket calls against Winsock");
     }
     for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-musl"] {
         assert_eq!(c_runtime_libs(triple), ["-lm", "-lpthread", "-ldl"], "{triple}: libm, libpthread and libdl are libraries of their own");
